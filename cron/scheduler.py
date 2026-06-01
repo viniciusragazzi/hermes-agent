@@ -615,6 +615,68 @@ def _send_media_via_adapter(
             logger.warning("Job '%s': failed to send media %s: %s", job.get("id", "?"), media_path, e)
 
 
+def _extract_platform_message_id(send_result) -> Optional[str]:
+    """Best-effort extraction of a platform-side message id from send result."""
+    raw_response = None
+    if isinstance(send_result, dict):
+        raw_response = send_result.get("raw_response") or send_result.get("response") or send_result
+    else:
+        raw_response = getattr(send_result, "raw_response", None)
+
+    if isinstance(raw_response, dict):
+        for key in ("message_id", "id", "msg_id"):
+            value = raw_response.get(key)
+            if value is not None:
+                return str(value)
+        result = raw_response.get("result")
+        if isinstance(result, dict):
+            for key in ("message_id", "id", "msg_id"):
+                value = result.get(key)
+                if value is not None:
+                    return str(value)
+    return None
+
+
+def _mirror_cron_delivery(
+    job: dict,
+    platform_name: str,
+    chat_id: str,
+    thread_id: Optional[str],
+    delivery_content: str,
+    platform_message_id: Optional[str] = None,
+) -> None:
+    """Mirror a successful cron delivery into the target gateway session."""
+    text = (delivery_content or "").strip()
+    if not text:
+        return
+    try:
+        from gateway.mirror import mirror_to_session
+
+        metadata = {
+            "job_id": job.get("id"),
+            "job_name": job.get("name", job.get("id")),
+            "platform": platform_name,
+            "chat_id": str(chat_id),
+            "thread_id": str(thread_id) if thread_id is not None else None,
+        }
+        if platform_message_id is not None:
+            metadata["platform_message_id"] = str(platform_message_id)
+
+        mirror_to_session(
+            platform=platform_name,
+            chat_id=str(chat_id),
+            message_text=text,
+            source_label=f"cron:{job.get('id', '?')}",
+            thread_id=str(thread_id) if thread_id is not None else None,
+            user_id=None,
+            create_if_missing=True,
+            platform_message_id=str(platform_message_id) if platform_message_id is not None else None,
+            metadata=metadata,
+        )
+    except Exception:
+        logger.debug("Job '%s': cron delivery mirror failed", job.get("id", "?"), exc_info=True)
+
+
 def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Optional[str]:
     """
     Deliver job output to the configured target(s) (origin chat, specific platform, etc.).
@@ -715,6 +777,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         # rooms (e.g. Matrix) where the standalone HTTP path cannot encrypt.
         runtime_adapter = (adapters or {}).get(platform)
         delivered = False
+        platform_message_id = None
         if runtime_adapter is not None and loop is not None and getattr(loop, "is_running", lambda: False)():
             send_metadata = {"thread_id": thread_id} if thread_id else None
             try:
@@ -742,7 +805,10 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                 job["id"], platform_name, chat_id, err,
                             )
                             adapter_ok = False  # fall through to standalone path
-                        elif (
+                        else:
+                            platform_message_id = _extract_platform_message_id(send_result)
+
+                        if (
                             send_result
                             and thread_id
                             and getattr(send_result, "raw_response", None)
@@ -771,6 +837,14 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 if adapter_ok:
                     logger.info("Job '%s': delivered to %s:%s via live adapter", job["id"], platform_name, chat_id)
                     delivered = True
+                    _mirror_cron_delivery(
+                        job,
+                        platform_name,
+                        chat_id,
+                        thread_id,
+                        cleaned_delivery_content,
+                        platform_message_id=platform_message_id,
+                    )
             except Exception as e:
                 logger.warning(
                     "Job '%s': live adapter delivery to %s:%s failed (%s), falling back to standalone",
@@ -804,6 +878,15 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 continue
 
             logger.info("Job '%s': delivered to %s:%s", job["id"], platform_name, chat_id)
+            platform_message_id = _extract_platform_message_id(result)
+            _mirror_cron_delivery(
+                job,
+                platform_name,
+                chat_id,
+                thread_id,
+                cleaned_delivery_content,
+                platform_message_id=platform_message_id,
+            )
 
     if delivery_errors:
         return "; ".join(delivery_errors)

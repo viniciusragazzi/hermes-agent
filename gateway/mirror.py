@@ -11,10 +11,14 @@ the full SessionStore machinery.
 
 import json
 import logging
+import os
+import tempfile
+import uuid
 from datetime import datetime
 from typing import Optional
 
 from hermes_cli.config import get_hermes_home
+from utils import atomic_replace
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +33,17 @@ def mirror_to_session(
     source_label: str = "cli",
     thread_id: Optional[str] = None,
     user_id: Optional[str] = None,
+    create_if_missing: bool = False,
+    platform_message_id: Optional[str] = None,
+    metadata: Optional[dict] = None,
 ) -> bool:
     """
     Append a delivery-mirror message to the target session's transcript.
 
     Finds the gateway session that matches the given platform + chat_id,
-    then writes a mirror entry to both the JSONL transcript and SQLite DB.
+    then writes a mirror entry to the SQLite DB.  If ``create_if_missing`` is
+    true, creates a minimal gateway session entry first; this lets cron output
+    delivered to a topic become context even when no user has spoken there yet.
 
     Returns True if mirrored successfully, False if no matching session or error.
     All errors are caught -- this is never fatal.
@@ -46,6 +55,14 @@ def mirror_to_session(
             thread_id=thread_id,
             user_id=user_id,
         )
+        if not session_id and create_if_missing:
+            session_id = _create_session_for_target(
+                platform,
+                str(chat_id),
+                thread_id=thread_id,
+                user_id=user_id,
+            )
+
         if not session_id:
             logger.debug(
                 "Mirror: no session found for %s:%s:%s:%s",
@@ -63,6 +80,10 @@ def mirror_to_session(
             "mirror": True,
             "mirror_source": source_label,
         }
+        if platform_message_id is not None:
+            mirror_msg["platform_message_id"] = str(platform_message_id)
+        if metadata:
+            mirror_msg["metadata"] = metadata
 
         _append_to_sqlite(session_id, mirror_msg)
 
@@ -149,6 +170,117 @@ def _find_session_id(
     return best_entry.get("session_id")
 
 
+def _create_session_for_target(
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Optional[str]:
+    """Create a minimal gateway session for a delivery target.
+
+    Cron can be the first actor in a Telegram topic. In that case there is no
+    existing ``sessions.json`` entry for ``mirror_to_session`` to attach to yet;
+    create the same lightweight index + SQLite session row that the gateway
+    would create when the first user message arrives.
+    """
+    try:
+        from gateway.config import Platform
+        from gateway.session import SessionSource, build_session_key
+
+        platform_obj = Platform(platform.lower())
+        chat_type = "group" if thread_id or str(chat_id).startswith("-") else "dm"
+        source = SessionSource(
+            platform=platform_obj,
+            chat_id=str(chat_id),
+            chat_type=chat_type,
+            user_id=str(user_id) if user_id is not None else None,
+            thread_id=str(thread_id) if thread_id is not None else None,
+        )
+        session_key = build_session_key(source)
+
+        _SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        data = {}
+        if _SESSIONS_INDEX.exists():
+            try:
+                with open(_SESSIONS_INDEX, encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
+            except Exception:
+                data = {}
+
+        existing = data.get(session_key)
+        if existing and existing.get("session_id"):
+            return existing.get("session_id")
+
+        now = datetime.now()
+        session_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+        data[session_key] = {
+            "session_key": session_key,
+            "session_id": session_id,
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+            "display_name": None,
+            "platform": platform_obj.value,
+            "chat_type": chat_type,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 0,
+            "last_prompt_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "cost_status": "unknown",
+            "expiry_finalized": False,
+            "suspended": False,
+            "resume_pending": False,
+            "resume_reason": None,
+            "last_resume_marked_at": None,
+            "is_fresh_reset": False,
+            "was_auto_reset": False,
+            "auto_reset_reason": None,
+            "reset_had_activity": False,
+            "origin": source.to_dict(),
+        }
+
+        fd, tmp_path = tempfile.mkstemp(
+            dir=str(_SESSIONS_DIR), suffix=".tmp", prefix=".sessions_"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            atomic_replace(tmp_path, _SESSIONS_INDEX)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError as exc:
+                logger.debug("Could not remove temp file %s: %s", tmp_path, exc)
+            raise
+
+        db = None
+        try:
+            from hermes_state import SessionDB
+
+            db = SessionDB()
+            db.create_session(session_id=session_id, source=platform_obj.value, user_id=user_id)
+        finally:
+            if db is not None:
+                db.close()
+
+        return session_id
+    except Exception as e:
+        logger.debug(
+            "Mirror: failed to create session for %s:%s:%s:%s: %s",
+            platform,
+            chat_id,
+            thread_id,
+            user_id,
+            e,
+        )
+        return None
+
 
 def _append_to_sqlite(session_id: str, message: dict) -> None:
     """Append a message to the SQLite session database."""
@@ -156,11 +288,15 @@ def _append_to_sqlite(session_id: str, message: dict) -> None:
     try:
         from hermes_state import SessionDB
         db = SessionDB()
-        db.append_message(
-            session_id=session_id,
-            role=message.get("role", "assistant"),
-            content=message.get("content"),
-        )
+        append_kwargs = {
+            "session_id": session_id,
+            "role": message.get("role", "assistant"),
+            "content": message.get("content"),
+        }
+        platform_message_id = message.get("platform_message_id")
+        if platform_message_id is not None:
+            append_kwargs["platform_message_id"] = str(platform_message_id)
+        db.append_message(**append_kwargs)
     except Exception as e:
         logger.debug("Mirror SQLite write failed: %s", e)
     finally:

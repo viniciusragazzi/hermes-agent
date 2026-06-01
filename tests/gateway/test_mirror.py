@@ -240,6 +240,78 @@ class TestMirrorToSession:
 
         assert result is False
 
+    def test_create_if_missing_creates_topic_session_and_mirrors(self, tmp_path):
+        sessions_dir, index_file = _setup_sessions(tmp_path, {})
+        created_sessions = []
+
+        class FakeSessionDB:
+            def create_session(self, session_id, source, **kwargs):
+                created_sessions.append((session_id, source, kwargs))
+
+            def append_message(self, **kwargs):
+                self.appended = kwargs
+
+            def close(self):
+                pass
+
+        fake_db = FakeSessionDB()
+
+        with patch.object(mirror_mod, "_SESSIONS_DIR", sessions_dir), \
+             patch.object(mirror_mod, "_SESSIONS_INDEX", index_file), \
+             patch("hermes_state.SessionDB", return_value=fake_db):
+            result = mirror_to_session(
+                "telegram",
+                "-1003971164066",
+                "Cron output",
+                source_label="cron:job123",
+                thread_id="702",
+                create_if_missing=True,
+                metadata={"job_id": "job123"},
+            )
+
+        assert result is True
+        data = json.loads(index_file.read_text())
+        assert list(data) == ["agent:main:telegram:group:-1003971164066:702"]
+        entry = data["agent:main:telegram:group:-1003971164066:702"]
+        assert entry["session_id"]
+        assert entry["origin"] == {
+            "platform": "telegram",
+            "chat_id": "-1003971164066",
+            "chat_name": None,
+            "chat_type": "group",
+            "user_id": None,
+            "user_name": None,
+            "thread_id": "702",
+            "chat_topic": None,
+        }
+        assert created_sessions == [(entry["session_id"], "telegram", {"user_id": None})]
+        assert fake_db.appended["session_id"] == entry["session_id"]
+        assert fake_db.appended["content"] == "Cron output"
+
+    def test_create_if_missing_does_not_cross_contaminate_other_topic(self, tmp_path):
+        sessions_dir, index_file = _setup_sessions(tmp_path, {
+            "topic_701": {
+                "session_id": "sess_topic_701",
+                "origin": {"platform": "telegram", "chat_id": "-1003971164066", "thread_id": "701"},
+                "updated_at": "2026-01-01T00:00:00",
+            },
+        })
+
+        with patch.object(mirror_mod, "_SESSIONS_DIR", sessions_dir), \
+             patch.object(mirror_mod, "_SESSIONS_INDEX", index_file), \
+             patch("gateway.mirror._append_to_sqlite") as mock_sqlite:
+            result = mirror_to_session(
+                "telegram",
+                "-1003971164066",
+                "Cron output",
+                source_label="cron:job123",
+                thread_id="702",
+                create_if_missing=False,
+            )
+
+        assert result is False
+        mock_sqlite.assert_not_called()
+
     def test_error_returns_false(self, tmp_path):
         with patch("gateway.mirror._find_session_id", side_effect=Exception("boom")):
             result = mirror_to_session("telegram", "123", "msg")
